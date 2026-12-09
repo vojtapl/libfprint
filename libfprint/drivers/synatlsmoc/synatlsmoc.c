@@ -46,6 +46,7 @@
 #include "fpi-usb-transfer.h"
 #include "pairing.h"
 #ifdef USE_SAMPLE_PAIRING_DATA
+#include <string.h>
 #include "sample_pairing_data.h"
 #endif
 #include "sensor_public_keys.h"
@@ -111,6 +112,8 @@ struct _FpiDeviceSynaTlsMoc
   /* quirks */
   gboolean disable_image_metrics;
   gboolean has_leds;
+  gboolean ctrl_transport;
+  guint8 usb_iface;
 
   /* VCSFW_CMD_LED_EX2 */
   guint led_event;
@@ -125,6 +128,9 @@ G_DEFINE_TYPE (FpiDeviceSynaTlsMoc, fpi_device_synatlsmoc, FP_TYPE_DEVICE);
 
 // clang-format off
 static const FpIdEntry id_table[] = {
+    { .vid = KENSINGTON_VENDOR_ID, .pid = 0x00F2, /* VeriMark Desktop */
+      .driver_data = SYNATLSMOC_DRIVER_DATA_HAS_LED |
+                     SYNATLSMOC_DRIVER_DATA_CTRL_TRANSPORT, },
     { .vid = KENSINGTON_VENDOR_ID, .pid = 0x8054,
       .driver_data = SYNATLSMOC_DRIVER_DATA_HAS_LED, },
     /* the sensors commented out are untested, but should be suported */
@@ -144,6 +150,61 @@ static const FpIdEntry id_table[] = {
     { .vid = 0, .pid = 0, .driver_data = 0 }, /* terminating entry */
 };
 // clang-format on
+
+/* Control transfer transport (Kensington VeriMark Desktop) =================
+ * Recovered from a USB trace of the Windows driver (6.0.9.1132):
+ *   0x40/0x19 wValue=1  wake the bridge
+ *   0xC0/0x1a 1 byte    1 = bridge ready
+ *   0x40/0x1b           let the bridge sleep
+ *   0x40/0x16           command, zero padded to a multiple of 8 bytes,
+ *                       wValue = length % 8
+ *   0xC0/0x17           response, wLength = expected size
+ */
+static gboolean
+synatlsmoc_bridge_wake (FpiDeviceSynaTlsMoc *self, GError **error)
+{
+  GUsbDevice *usb = fpi_device_get_usb_device (FP_DEVICE (self));
+
+  if (!g_usb_device_control_transfer (
+          usb, G_USB_DEVICE_DIRECTION_HOST_TO_DEVICE,
+          G_USB_DEVICE_REQUEST_TYPE_VENDOR, G_USB_DEVICE_RECIPIENT_DEVICE,
+          REQUEST_BRIDGE_WAKE, 1, 0, NULL, 0, NULL, 2000, NULL, error))
+    return FALSE;
+
+  for (guint i = 0; i < 50; i++)
+    {
+      guint8 ready = 0;
+      gsize actual = 0;
+
+      if (!g_usb_device_control_transfer (
+              usb, G_USB_DEVICE_DIRECTION_DEVICE_TO_HOST,
+              G_USB_DEVICE_REQUEST_TYPE_VENDOR, G_USB_DEVICE_RECIPIENT_DEVICE,
+              REQUEST_BRIDGE_READY, 0, 0, &ready, 1, &actual, 2000, NULL,
+              error))
+        return FALSE;
+      if (actual == 1 && ready == 1)
+        return TRUE;
+      g_usleep (20 * 1000);
+    }
+
+  g_propagate_error (error,
+                     fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                               "Sensor bridge did not become ready"));
+  return FALSE;
+}
+
+static void
+synatlsmoc_bridge_sleep (FpiDeviceSynaTlsMoc *self)
+{
+  g_autoptr (GError) error = NULL;
+
+  if (!g_usb_device_control_transfer (
+          fpi_device_get_usb_device (FP_DEVICE (self)),
+          G_USB_DEVICE_DIRECTION_HOST_TO_DEVICE,
+          G_USB_DEVICE_REQUEST_TYPE_VENDOR, G_USB_DEVICE_RECIPIENT_DEVICE,
+          REQUEST_BRIDGE_SLEEP, 0, 0, NULL, 0, NULL, 2000, NULL, &error))
+    fp_dbg ("Bridge sleep failed: %s", error->message);
+}
 
 static gboolean
 synatlsmoc_is_in_bootloader_mode (FpiDeviceSynaTlsMoc *self)
@@ -787,8 +848,27 @@ synatlsmoc_cmd_run_state (FpiSsm *ssm, FpDevice *device)
       transfer = fpi_usb_transfer_new (device);
       transfer->ssm = ssm;
       transfer->short_is_error = FALSE;
-      fpi_usb_transfer_fill_bulk (transfer, SYNATLSMOC_EP_RESP_IN,
-                                  data->length_in);
+      if (self->ctrl_transport)
+        {
+          gsize length = data->length_in;
+          guint16 value = 0;
+
+          if (length > BRIDGE_MAX_RESPONSE)
+            {
+              length = BRIDGE_MAX_RESPONSE;
+              value = BRIDGE_RESPONSE_UNKNOWN_SIZE;
+            }
+          fpi_usb_transfer_fill_control (
+              transfer, G_USB_DEVICE_DIRECTION_DEVICE_TO_HOST,
+              G_USB_DEVICE_REQUEST_TYPE_VENDOR,
+              G_USB_DEVICE_RECIPIENT_DEVICE, REQUEST_BRIDGE_RESPONSE,
+              value, 0, length);
+        }
+      else
+        {
+          fpi_usb_transfer_fill_bulk (transfer, SYNATLSMOC_EP_RESP_IN,
+                                      data->length_in);
+        }
       fpi_usb_transfer_submit (
           g_steal_pointer (&transfer), SYNATLSMOC_USB_RECV_TIMEOUT, NULL,
           synatlsmoc_cmd_receive_cb, data);
@@ -883,8 +963,23 @@ synatlsmoc_exec_cmd (FpiDeviceSynaTlsMoc *self, gboolean raw, gboolean check_res
   transfer->short_is_error = TRUE;
   transfer->ssm = self->cmd_ssm;
 
-  fpi_usb_transfer_fill_bulk_full (transfer, SYNATLSMOC_EP_CMD_OUT, wrapped,
-                                   wrapped_len, g_free);
+  if (self->ctrl_transport)
+    {
+      gsize padded_len = (wrapped_len + 7) & ~((gsize) 7);
+
+      fpi_usb_transfer_fill_control (
+          transfer, G_USB_DEVICE_DIRECTION_HOST_TO_DEVICE,
+          G_USB_DEVICE_REQUEST_TYPE_VENDOR, G_USB_DEVICE_RECIPIENT_DEVICE,
+          REQUEST_BRIDGE_COMMAND, wrapped_len % 8, 0, padded_len);
+      memset (transfer->buffer, 0, padded_len);
+      memcpy (transfer->buffer, wrapped, wrapped_len);
+      g_free (wrapped);
+    }
+  else
+    {
+      fpi_usb_transfer_fill_bulk_full (transfer, SYNATLSMOC_EP_CMD_OUT,
+                                       wrapped, wrapped_len, g_free);
+    }
 
   g_assert (self->cmd_transfer == NULL);
   self->cmd_transfer = transfer;
@@ -1003,7 +1098,8 @@ recv_get_version (FpDevice *device, guchar *buffer_in, gsize length_in, GError *
           fp_warn ("get_version failed (%s), resetting and retrying", error->message);
           open_ssm_data->tried_get_version_reset = TRUE;
           g_clear_error (&error);
-          if (g_usb_device_reset (fpi_device_get_usb_device (device), &error))
+          if (g_usb_device_reset (fpi_device_get_usb_device (device), &error) &&
+              (!self->ctrl_transport || synatlsmoc_bridge_wake (self, &error)))
             {
               fpi_ssm_jump_to_state (self->task_ssm, OPEN_TLS_STATUS);
               return;
@@ -3812,8 +3908,10 @@ synatlsmoc_open_done (FpiSsm *ssm, FpDevice *device, GError *error)
   if (error)
     {
       synatlsmoc_drop_session (self);
-      g_usb_device_release_interface (fpi_device_get_usb_device (device), 0, 0,
-                                      NULL);
+      if (self->ctrl_transport)
+        synatlsmoc_bridge_sleep (self);
+      g_usb_device_release_interface (fpi_device_get_usb_device (device),
+                                      self->usb_iface, 0, NULL);
       synatlsmoc_task_ssm_done (ssm, device, error);
       return;
     }
@@ -3981,16 +4079,30 @@ synatlsmoc_open (FpDevice *device)
   self->has_leds = (fpi_device_get_driver_data (device) &
                     SYNATLSMOC_DRIVER_DATA_HAS_LED) != 0;
 
-  if (self->session == NULL && !g_usb_device_reset (
-                                   fpi_device_get_usb_device (device), &error))
+  self->ctrl_transport = (fpi_device_get_driver_data (device) &
+                          SYNATLSMOC_DRIVER_DATA_CTRL_TRANSPORT) != 0;
+  self->usb_iface = self->ctrl_transport ? 1 : 0;
+
+  /* No USB reset on bridged sensors: it would also reset the FIDO
+   * interface of the composite device */
+  if (self->session == NULL && !self->ctrl_transport &&
+      !g_usb_device_reset (fpi_device_get_usb_device (device), &error))
     {
       fpi_device_open_complete (device, error);
       return;
     }
 
-  if (!g_usb_device_claim_interface (fpi_device_get_usb_device (device), 0, 0,
-                                     &error))
+  if (!g_usb_device_claim_interface (fpi_device_get_usb_device (device),
+                                     self->usb_iface, 0, &error))
     {
+      fpi_device_open_complete (device, error);
+      return;
+    }
+
+  if (self->ctrl_transport && !synatlsmoc_bridge_wake (self, &error))
+    {
+      g_usb_device_release_interface (fpi_device_get_usb_device (device),
+                                      self->usb_iface, 0, NULL);
       fpi_device_open_complete (device, error);
       return;
     }
@@ -4082,7 +4194,10 @@ synatlsmoc_close_ssm_done (FpiSsm *ssm, FpDevice *device, GError *error)
   if (self->session_out_of_sync)
     synatlsmoc_drop_session (self);
 
-  g_usb_device_release_interface (fpi_device_get_usb_device (device), 0, 0, NULL);
+  if (self->ctrl_transport)
+    synatlsmoc_bridge_sleep (self);
+  g_usb_device_release_interface (fpi_device_get_usb_device (device),
+                                  self->usb_iface, 0, NULL);
 
   synatlsmoc_task_ssm_done (ssm, device, error);
 

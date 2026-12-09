@@ -39,6 +39,9 @@ G_DECLARE_FINAL_TYPE (FpiDeviceSynaTlsMoc, fpi_device_synatlsmoc, FPI, DEVICE_SY
 #define KENSINGTON_VENDOR_ID 0x047d
 
 #define SYNATLSMOC_DRIVER_DATA_HAS_LED 1
+/* Sensor behind a USB bridge MCU: no bulk endpoints, commands go over
+ * vendor control transfers and the sensor is on interface 1 */
+#define SYNATLSMOC_DRIVER_DATA_CTRL_TRANSPORT 2
 
 #define SYNATLSMOC_EP_CMD_OUT (0x1 | FPI_USB_ENDPOINT_OUT)
 #define SYNATLSMOC_EP_RESP_IN (0x1 | FPI_USB_ENDPOINT_IN)
@@ -46,6 +49,14 @@ G_DECLARE_FINAL_TYPE (FpiDeviceSynaTlsMoc, fpi_device_synatlsmoc, FPI, DEVICE_SY
 
 #define REQUEST_TLS_SESSION_STATUS 0x14
 #define REQUEST_DFT_WRITE 0x15
+/* control transfer transport; request names are non-original */
+#define REQUEST_BRIDGE_COMMAND 0x16
+#define REQUEST_BRIDGE_RESPONSE 0x17
+#define REQUEST_BRIDGE_WAKE 0x19
+#define REQUEST_BRIDGE_READY 0x1a
+#define REQUEST_BRIDGE_SLEEP 0x1b
+#define BRIDGE_MAX_RESPONSE 4096
+#define BRIDGE_RESPONSE_UNKNOWN_SIZE 0x8000
 
 #define TLS_SESSION_STATUS_RESP_LEN 2
 
