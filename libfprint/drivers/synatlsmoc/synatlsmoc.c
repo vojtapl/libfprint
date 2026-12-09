@@ -967,6 +967,10 @@ synatlsmoc_exec_cmd (FpiDeviceSynaTlsMoc *self, gboolean raw, gboolean check_res
     {
       gsize padded_len = (wrapped_len + 7) & ~((gsize) 7);
 
+      fp_dbg ("ctrl cmd 0x%02x: len=%" G_GSIZE_FORMAT " padded=%" G_GSIZE_FORMAT
+              " wValue=%" G_GSIZE_FORMAT " raw=%d",
+              cmd[0], wrapped_len, padded_len, wrapped_len % 8, raw);
+
       fpi_usb_transfer_fill_control (
           transfer, G_USB_DEVICE_DIRECTION_HOST_TO_DEVICE,
           G_USB_DEVICE_REQUEST_TYPE_VENDOR, G_USB_DEVICE_RECIPIENT_DEVICE,
@@ -1259,7 +1263,25 @@ recv_tls_data (FpDevice *device, guint8 *buffer_in, gsize length_in, GError *err
 
   if (tls_session_has_data (self->session))
     {
-      fpi_ssm_jump_to_state (self->task_ssm, OPEN_TLS_SEND_DATA);
+      /* The VeriMark Desktop sometimes stalls EP0 and drops off the bus
+       * (re-enumerates) when the next handshake flight (~616 bytes) arrives
+       * right after its previous reply: on a fast host that is < 1 ms later,
+       * while the sensor is apparently still busy. Give it a short pause. */
+      guint delay_ms = 0;
+
+      if (self->ctrl_transport)
+        {
+          const gchar *env = g_getenv ("SYNATLSMOC_TLS_FLIGHT_DELAY_MS");
+
+          delay_ms = env ? (guint) g_ascii_strtoull (env, NULL, 10)
+                         : SYNATLSMOC_TLS_FLIGHT_DELAY_MS;
+        }
+
+      if (delay_ms > 0)
+        fpi_ssm_jump_to_state_delayed (self->task_ssm, OPEN_TLS_SEND_DATA,
+                                       delay_ms);
+      else
+        fpi_ssm_jump_to_state (self->task_ssm, OPEN_TLS_SEND_DATA);
     }
   else if (!tls_session_is_established (self->session))
     {

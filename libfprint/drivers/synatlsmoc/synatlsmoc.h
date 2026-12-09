@@ -49,6 +49,10 @@ G_DECLARE_FINAL_TYPE (FpiDeviceSynaTlsMoc, fpi_device_synatlsmoc, FPI, DEVICE_SY
 
 #define REQUEST_TLS_SESSION_STATUS 0x14
 #define REQUEST_DFT_WRITE 0x15
+/* Pause before each further TLS handshake flight on the VeriMark Desktop,
+ * see recv_tls_data(); override with SYNATLSMOC_TLS_FLIGHT_DELAY_MS */
+#define SYNATLSMOC_TLS_FLIGHT_DELAY_MS 50
+
 /* control transfer transport; request names are non-original */
 #define REQUEST_BRIDGE_COMMAND 0x16
 #define REQUEST_BRIDGE_RESPONSE 0x17
