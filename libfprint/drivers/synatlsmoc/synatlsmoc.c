@@ -131,6 +131,7 @@ static const FpIdEntry id_table[] = {
     { .vid = SYNAPTICS_VENDOR_ID,  .pid = 0x00BE, },
     { .vid = SYNAPTICS_VENDOR_ID,  .pid = 0x00C9, },
     { .vid = SYNAPTICS_VENDOR_ID,  .pid = 0x00D1, },
+    { .vid = SYNAPTICS_VENDOR_ID,  .pid = 0x00D4, },
     { .vid = SYNAPTICS_VENDOR_ID,  .pid = 0x00D6,
       .driver_data = SYNATLSMOC_DRIVER_DATA_HAS_LED, },
     { .vid = SYNAPTICS_VENDOR_ID,  .pid = 0x00D8, },
@@ -692,7 +693,11 @@ synatlsmoc_cmd_receive_cb (FpiUsbTransfer *transfer,
 
   if (error)
     {
-      fpi_ssm_mark_failed (transfer->ssm, error);
+      fp_warn ("Failed to get TLS status (%s), falling back to GET_VERSION",
+               error->message);
+      g_error_free (error);
+      self->server_established = FALSE;
+      fpi_ssm_jump_to_state (transfer->ssm, OPEN_GET_VERSION);
       return;
     }
 
@@ -3260,7 +3265,11 @@ synatlsmoc_tls_status_cb (FpiUsbTransfer *transfer, FpDevice *device, gpointer u
 
   if (error)
     {
-      fpi_ssm_mark_failed (transfer->ssm, error);
+      fp_warn ("Failed to get TLS status (%s), falling back to GET_VERSION",
+               error->message);
+      g_error_free (error);
+      self->server_established = FALSE;
+      fpi_ssm_jump_to_state (transfer->ssm, OPEN_GET_VERSION);
       return;
     }
 
